@@ -14,7 +14,7 @@
 <text x="262" y="143" fill="#58a6ff" font-size="26" font-weight="700">0</text>
 <rect x="466" y="82" width="205" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
 <text x="480" y="108" fill="#8b949e" font-size="13">Open issues + PRs</text>
-<text x="480" y="143" fill="#58a6ff" font-size="26" font-weight="700">1</text>
+<text x="480" y="143" fill="#58a6ff" font-size="26" font-weight="700">2</text>
 <rect x="684" y="82" width="205" height="82" rx="10" fill="#161b22" stroke="#30363d"/>
 <text x="698" y="108" fill="#8b949e" font-size="13">Watchers</text>
 <text x="698" y="143" fill="#58a6ff" font-size="26" font-weight="700">0</text>
