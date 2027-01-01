@@ -2,7 +2,6 @@ name: github-metrics
 
 on:
   schedule:
-    # Runs daily at 00:15 UTC; output is committed to docs/assets/github-metrics.svg.
     - cron: '15 0 * * *'
   workflow_dispatch:
   push:
@@ -10,6 +9,11 @@ on:
       - main
     paths:
       - .github/workflows/metrics.yml
+
+# One repository-scoped run at a time. No personal-account queries or global PAT scopes.
+concurrency:
+  group: github-repository-metrics
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -19,50 +23,199 @@ jobs:
   metrics:
     name: Generate repository metrics SVG
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Generate GitHub repository metrics
-        uses: lowlighter/metrics@latest
+        env:
+          METRICS_READ_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, json, os, pathlib, time, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+
+          repo_name = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["METRICS_READ_TOKEN"]
+          api_root = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          def get(endpoint, optional=False):
+              url = api_root + "/repos/" + repo_name + endpoint
+              for n in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={
+                          "Authorization": "Bearer " + token,
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "repository-metrics"})
+                      with urllib.request.urlopen(req, timeout=20) as response:
+                          if response.status == 204:
+                              return [] if optional else None
+                          return json.load(response)
+                  except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                      status = getattr(exc, "code", None)
+                      if n < 2 and (status is None or status == 429 or status >= 500):
+                          time.sleep(2 ** n)
+                          continue
+                      if optional:
+                          print(f"::warning::Optional metrics {endpoint} unavailable ({status or 'network'}).")
+                          return None
+                      raise RuntimeError(f"Repository metadata request failed ({status or 'network'}).") from None
+
+          repo = get("")
+          if not isinstance(repo, dict) or repo.get("full_name", "").lower() != repo_name.lower():
+              raise RuntimeError("Repository metadata did not match the current repository.")
+          keys = ("stargazers_count", "forks_count", "open_issues_count", "subscribers_count")
+          if any(not isinstance(repo.get(k), int) or repo[k] < 0 for k in keys):
+              raise RuntimeError("Repository metadata returned invalid counters.")
+          languages = get("/languages", optional=True)
+          if not isinstance(languages, dict):
+              languages = None
+          contributors = get("/contributors?per_page=8&anon=false", optional=True)
+          if not isinstance(contributors, list):
+              contributors = None
+
+          def esc(v):
+              return html.escape(str(v), quote=True)
+          rows = sorted(((name, val) for name, val in (languages or {}).items()
+                         if isinstance(val, int) and val > 0), key=lambda x: (-x[1], x[0]))[:8]
+          total = sum(v for v in (languages or {}).values() if isinstance(v, int) and v > 0)
+          people = [(x.get("login"), x.get("contributions")) for x in (contributors or [])
+                    if isinstance(x, dict) and isinstance(x.get("login"), str)
+                    and isinstance(x.get("contributions"), int)]
+          height = max(300 + 28 * max(len(rows), len(people), 1), 400)
+          svg = [
+              f'<svg xmlns="http://www.w3.org/2000/svg" width="920" height="{height}" viewBox="0 0 920 {height}" role="img" aria-labelledby="title desc">',
+              f'<title id="title">{esc(repo_name)} repository metrics</title>',
+              '<desc id="desc">Current GitHub repository counters, language bytes and top contributors.</desc>',
+              f'<rect width="920" height="{height}" rx="16" fill="#0d1117"/>',
+              f'<rect x="1" y="1" width="918" height="{height-2}" rx="15" fill="none" stroke="#30363d"/>',
+              '<g font-family="system-ui,-apple-system,Segoe UI,Arial,sans-serif">',
+              f'<text x="30" y="37" fill="#f0f6fc" font-size="22" font-weight="700">{esc(repo_name)}</text>',
+              '<text x="30" y="62" fill="#8b949e" font-size="12">Repository metrics · GitHub REST API</text>',
+          ]
+          for i, (label, key) in enumerate(zip(
+              ("Stars", "Forks", "Open issues + PRs", "Watchers"), keys)):
+              x = 30 + i * 218
+              svg += [f'<rect x="{x}" y="82" width="205" height="82" rx="10" fill="#161b22" stroke="#30363d"/>',
+                      f'<text x="{x+14}" y="108" fill="#8b949e" font-size="13">{label}</text>',
+                      f'<text x="{x+14}" y="143" fill="#58a6ff" font-size="26" font-weight="700">{repo[key]:,}</text>']
+          svg += ['<text x="30" y="202" fill="#f0f6fc" font-size="17" font-weight="600">Languages · bytes</text>',
+                  '<text x="495" y="202" fill="#f0f6fc" font-size="17" font-weight="600">Top contributors · commits</text>']
+          if rows:
+              for i, (name, val) in enumerate(rows):
+                  y = 230 + 28 * i
+                  pct = 100 * val / total
+                  svg += [f'<text x="30" y="{y}" fill="#c9d1d9" font-size="13">{esc(name[:29])}</text>',
+                          f'<rect x="207" y="{y-10}" width="180" height="8" rx="4" fill="#30363d"/>',
+                          f'<rect x="207" y="{y-10}" width="{max(1, 180*pct/100):.1f}" height="8" rx="4" fill="#56d364"/>',
+                          f'<text x="453" y="{y}" text-anchor="end" fill="#c9d1d9" font-size="12">{pct:.1f}%</text>']
+          else:
+              label = "Unavailable from API" if languages is None else "No language data"
+              svg += [f'<text x="30" y="230" fill="#8b949e" font-size="13">{label}</text>']
+          if people:
+              for i, (login, count) in enumerate(people):
+                  y = 230 + 28 * i
+                  svg += [f'<text x="495" y="{y}" fill="#c9d1d9" font-size="13">{esc(login[:40])}</text>',
+                          f'<text x="875" y="{y}" text-anchor="end" fill="#c9d1d9" font-size="13">{count:,}</text>']
+          else:
+              label = "Unavailable from API" if contributors is None else "No contributor data"
+              svg += [f'<text x="495" y="230" fill="#8b949e" font-size="13">{label}</text>']
+          svg += [f'<text x="30" y="{height-24}" fill="#8b949e" font-size="12">Public repository statistics only; restricted traffic and account-wide data are not queried.</text>',
+                  '</g></svg>']
+          target = pathlib.Path("docs/assets/github-metrics.svg")
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text("\n".join(svg) + "\n", encoding="utf-8")
+          root = ET.parse(target).getroot()
+          if root.tag != "{http://www.w3.org/2000/svg}svg" or len(target.read_bytes()) < 500:
+              raise RuntimeError("SVG validation failed.")
+          print(f"Validated {target} for {repo_name}.")
+          PY
+
+      - name: Upload verified metrics SVG
+        uses: actions/upload-artifact@v4
         with:
-          # Output path; the action opens/updates a PR when this file changes.
-          # Requires manual review to merge. If metrics unchanged, no PR is created.
-          filename: docs/assets/github-metrics.svg
+          name: github-repository-metrics
+          path: docs/assets/github-metrics.svg
+          if-no-files-found: error
+          retention-days: 7
 
-          # Auth: METRICS_TOKEN must be a fine-grained PAT or GitHub App token that
-          # can create pull requests in this repository. GITHUB_TOKEN is kept only
-          # as a read/render fallback because many orgs disallow PR creation from it.
-          token: ${{ secrets.METRICS_TOKEN || secrets.GITHUB_TOKEN }}
-          committer_token: ${{ secrets.METRICS_TOKEN }}
-          output_action: pull-request
-          output_condition: data-changed
+      - name: Create or update review pull request
+        env:
+          METRICS_WRITE_TOKEN: ${{ secrets.METRICS_TOKEN || github.token }}
+          METRICS_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, urllib.error, urllib.parse, urllib.request
 
-          # Use the repository template (per-repo metrics, not user metrics).
-          # Organization-owned repositories must be targeted explicitly, otherwise
-          # lowlighter/metrics infers the token owner and treats the target as an org.
-          template: repository
-          base: ''
-          user: nexu-io
-          repo: open-design
+          repo = os.environ["GITHUB_REPOSITORY"]
+          default = os.environ["METRICS_DEFAULT_BRANCH"]
+          owner = repo.split("/", 1)[0]
+          branch = "automation/github-metrics-svg"
+          target = "docs/assets/github-metrics.svg"
+          raw = pathlib.Path(target).read_bytes()
+          blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+          root = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/") + "/repos/" + repo
+          token = os.environ["METRICS_WRITE_TOKEN"]
 
-          # Plugins. Anything that requires a personal token will silently no-op
-          # without METRICS_TOKEN — the rest still produce a useful SVG.
-          plugin_contributors: yes
-          plugin_contributors_categories: |
-            {
-              "Skills": "skills/**",
-              "Design systems": "design-systems/**",
-              "Web": "apps/web/**",
-              "Daemon": "apps/daemon/**",
-              "Docs": "docs/**"
-            }
-          plugin_followup: yes
-          plugin_followup_sections: pr, issue
-          plugin_languages: yes
-          plugin_languages_details: lines, percentage
-          plugin_languages_limit: 8
-          plugin_lines: yes
-          plugin_traffic: yes
-          plugin_stargazers: yes
-          plugin_stargazers_charts_type: chartist
+          def request(method, path, body=None, optional=False):
+              req = urllib.request.Request(root + path,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  method=method, headers={"Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json", "User-Agent": "repository-metrics"})
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  if optional and exc.code == 404:
+                      return None
+                  raise
 
-          config_timezone: Asia/Shanghai
-          config_display: large
+          def summary(message):
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+                  file.write(message + "\n")
+
+          def contents(ref):
+              return request("GET", "/contents/" + target + "?ref=" +
+                  urllib.parse.quote(ref, safe=""), optional=True)
+
+          try:
+              base_file = contents(default)
+              if base_file and base_file.get("sha") == blob:
+                  summary("SVG unchanged; no review pull request needed.")
+              else:
+                  base_ref = request("GET", "/git/ref/heads/" + urllib.parse.quote(default, safe="/"))
+                  branch_url = "/git/ref/heads/" + urllib.parse.quote(branch, safe="/")
+                  work_ref = request("GET", branch_url, optional=True)
+                  if work_ref:
+                      changes = request("GET", "/compare/" + urllib.parse.quote(default, safe="") +
+                          "..." + urllib.parse.quote(branch, safe=""))
+                      if any(f.get("filename") != target for f in changes.get("files", [])):
+                          raise RuntimeError("Existing automation branch contains unrelated files; refusing to update it.")
+                  else:
+                      request("POST", "/git/refs", {"ref": "refs/heads/" + branch,
+                          "sha": base_ref["object"]["sha"]})
+                  current = contents(branch)
+                  if not current or current.get("sha") != blob:
+                      write = {"message": "chore: refresh repository metrics SVG",
+                          "content": base64.b64encode(raw).decode("ascii"), "branch": branch}
+                      if current:
+                          write["sha"] = current["sha"]
+                      request("PUT", "/contents/" + target, write)
+                  prs = request("GET", "/pulls?" + urllib.parse.urlencode({
+                      "state": "open", "base": default, "head": owner + ":" + branch}))
+                  if prs:
+                      summary("Metrics review pull request updated: " + prs[0]["html_url"])
+                  else:
+                      pr = request("POST", "/pulls", {"title": "chore: refresh repository metrics",
+                          "body": "Automated GitHub REST metrics SVG. Only the generated SVG is proposed; manual review is required.",
+                          "head": branch, "base": default})
+                      summary("Metrics review pull request created: " + pr["html_url"])
+          except urllib.error.HTTPError as exc:
+              if exc.code in (401, 403):
+                  summary("::warning::SVG generated and uploaded successfully; automated pull request publication denied by repository/token policy. Download the workflow artifact or review the automation branch. No permissions were expanded.")
+              else:
+                  raise RuntimeError(f"Metrics publication failed (HTTP {exc.code}); the verified SVG artifact is retained.") from None
+          PY
